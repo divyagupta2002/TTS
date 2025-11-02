@@ -1,0 +1,7 @@
+torch==2.8
+rotary-embedding-torch
+flash-attn --no-build-isolation
+einops
+neucodec
+git+https://github.com/supertone-inc/super-monotonic-align.git
+tensorboard
