@@ -55,7 +55,7 @@ class DistributedTrainer:
             logger.info(f"Loaded model snapshot from {self.snapshot_path} on GPU {gpu_id} with epoch {self.epochs_ran}")
 
 
-        self.model = DDP(self.model, device_ids=[self.gpu_id])
+        self.model = DDP(self.model, device_ids=[self.gpu_id], find_unused_parameters=True)
         self.train_dataloader, self.ep_steps = self._prepare_dataloader(train_dataset, batch_size)
         self.val_dataloader, self.val_steps = self._prepare_dataloader(val_dataset, batch_size, shuffle=False)
         self.total_steps = self.num_epochs * self.ep_steps
@@ -106,12 +106,10 @@ class DistributedTrainer:
                 padded_audios, audio_lens = padded_audios.to(self.gpu_id), audio_lens.to(self.gpu_id)
 
                 with torch.amp.autocast(device_type='cuda', dtype = torch.bfloat16):
-                    velocity, log_dur, mas_out = self.model(padded_tokens, padded_audios, token_lens, audio_lens)
+                    velocity, dur = self.model(padded_tokens, padded_audios, token_lens, audio_lens)
                     vel_loss = self.loss_fn(velocity, padded_audios)
-                    
-                    dur_gt = mas_out.sum(dim=2) + 1
-                    dur_gt = dur_gt.log()
-                    dur_loss = self.loss_fn(log_dur, dur_gt)
+
+                    dur_loss = self.loss_fn(dur, audio_lens)
                     loss = vel_loss + dur_loss
                     
                 loss.backward()
@@ -154,13 +152,10 @@ class DistributedTrainer:
             targets, target_lens = targets.to(self.gpu_id), target_lens.to(self.gpu_id)
 
             with torch.amp.autocast(device_type='cuda', dtype = torch.bfloat16):
-                velocity, log_dur, mas_out = self.model(phonemes, targets, phoneme_lens, target_lens)
+                velocity, dur = self.model(phonemes, targets, phoneme_lens, target_lens)
                 vel_loss = self.loss_fn(velocity, targets)
-                
-                dur_gt = mas_out.sum(dim=2) + 1
-                dur_gt = dur_gt.log()
-                dur_loss = self.loss_fn(log_dur, dur_gt)
-                loss = vel_loss + 0.1 * dur_loss
+                dur_loss = self.loss_fn(dur, target_lens)
+                loss = vel_loss + dur_loss
 
             total_loss += loss
 

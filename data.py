@@ -40,7 +40,7 @@ class SpeechDataset(Dataset):
         file_name = self.files[idx]
         audio_path = os.path.join(self.audio_arr_dir, file_name)
         audio_arr = np.load(audio_path)
-        audio_tensor = torch.tensor(audio_arr, dtype=torch.float32)
+        audio_tensor = torch.tensor(audio_arr)
         
         transcript = self.transcripts_lookup[file_name.replace('.npy', '')]
         tokens = self.char_idxs(str(transcript))
@@ -54,8 +54,8 @@ def collate_fn(batch: List[Tuple[torch.Tensor, int, torch.Tensor, int]]) -> Tupl
     padded_tokens = pad_sequence(token_seqs, batch_first=True, padding_value=0)
     padded_audios = pad_sequence(audio_seqs, batch_first=True, padding_value=0.0)
     
-    token_lens_tensor = torch.tensor(token_lens, dtype=torch.long)
-    audio_lens_tensor = torch.tensor(audio_lens, dtype=torch.long)
+    token_lens_tensor = torch.tensor(token_lens)
+    audio_lens_tensor = torch.tensor(audio_lens, dtype=torch.float32)
     
     return padded_tokens, token_lens_tensor, padded_audios, audio_lens_tensor
 

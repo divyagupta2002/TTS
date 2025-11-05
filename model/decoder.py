@@ -23,12 +23,12 @@ class TimeEmbedding(nn.Module):
         return emb
     
 class ResNetBlock(nn.Module):
-    def __init__(self, in_channels, out_channels, time_emb_dim, kernel_size=3, dilation=1, dropout=0.1):
+    def __init__(self, in_channels, out_channels, time_emb_dim, kernel_size=5, dilation=1, dropout=0.1):
         super(ResNetBlock, self).__init__()
         # Add dilated convolutions for larger receptive field
         self.conv1 = nn.Conv1d(in_channels, out_channels, kernel_size, padding='same', dilation=dilation)
         self.time_emb_proj = nn.Linear(time_emb_dim, out_channels)
-        self.conv2 = nn.Conv1d(out_channels, out_channels, kernel_size, padding='same', dilation=dilation)
+        self.conv2 = nn.Conv1d(out_channels, out_channels, kernel_size = 3, padding='same', dilation=dilation)
         self.dropout = nn.Dropout(dropout)
         self.norm1 = nn.LayerNorm(out_channels)
         self.norm2 = nn.LayerNorm(out_channels)
@@ -43,8 +43,8 @@ class ResNetBlock(nn.Module):
             x_mask: [B, T] mask (1 for valid, 0 for padding)
         """
         x = rearrange(x, 'b t c -> b c t')
-        x_mask = rearrange(x_mask, 'b t -> b 1 t')
-        x = x * x_mask
+        x_mask_expanded = rearrange(x_mask, 'b t -> b 1 t')
+        x = x * x_mask_expanded
         residual = self.residual_conv(x)
 
         # First conv block
@@ -61,7 +61,7 @@ class ResNetBlock(nn.Module):
         
         # Second conv block
         out = rearrange(out, 'b t c -> b c t')
-        out = self.conv2(out* x_mask)
+        out = self.conv2(out* x_mask_expanded)
         out = rearrange(out, 'b c t -> b t c')
         out = self.norm2(out)
         out = self.activation(out)
@@ -85,46 +85,38 @@ class MultiHeadSelfAttn(nn.Module):
         self.out_proj = nn.Linear(embed_dim, embed_dim, bias=False)
         self.dropout = nn.Dropout(dropout)
 
-    def pack_for_flashattn(self, qkv, seq_lens, mask):
-        B = seq_lens.size(0)
-        
-        cu_seqlens  = torch.zeros(B + 1, device=qkv.device, dtype=torch.int32)
-        cu_seqlens[1:] = torch.cumsum(seq_lens, dim=0)
+    def pack_for_flashattn(self, qkv, mask):
+        mask_flat = mask.flatten()
 
-        mask_flat = mask.reshape(-1)
+        qkv = rearrange(qkv, 'b t three h h_dim -> (b t) three h h_dim')
 
-        qkv = rearrange(qkv, 'b t (three h h_dim) -> (b t) three h h_dim', three=3, h=self.num_heads, h_dim=self.head_dim)
         qkv_packed = qkv[mask_flat]
 
-        return qkv_packed, cu_seqlens
-    
-    def unpack_from_flashattn(self, out_packed, seq_lens, max_len=None):
-        B = seq_lens.numel()
-        max_len = max_len or seq_lens.max().item()
+        return qkv_packed
 
-        out_padded = torch.zeros((B, max_len, self.num_heads, self.head_dim), device=out_packed.device, dtype=out_packed.dtype)
-        start = 0
-        for b in range(B):
-            seqlen = seq_lens[b].item()
-            end = start + seqlen
-            out_padded[b, :seqlen] = out_packed[start:end]
-            start = end
-        return out_padded
+    def unpack_from_flashattn(self, out_packed, mask):
+        out = torch.zeros(mask.size(0) * mask.size(1), self.num_heads, self.head_dim, device=out_packed.device, dtype=out_packed.dtype)
 
+        mask_flat = mask.flatten()
+        out[mask_flat] = out_packed
 
-    def forward(self, x, seq_lens, x_mask):
+        out = rearrange(out, '(b t) h h_dim -> b t h h_dim', b=mask.size(0), t=mask.size(1))
+        return out
+
+    def forward(self, x, cu_seqlens, x_mask):
         qkv = self.qkv_proj(x)
+        qkv = rearrange(qkv, 'b t (three h h_dim) -> b t three h h_dim', three=3, h=self.num_heads, h_dim=self.head_dim)
 
-        qkv_packed, cu_seqlens = self.pack_for_flashattn(qkv, seq_lens, x_mask)
-        attn_output_packed = flash_attn_varlen_qkvpacked_func(
-            qkv_packed, cu_seqlens, max_seqlen=qkv.size(1), dropout_p=self.dropout.p if self.training else 0.0, causal=False
+        qkv_packed = self.pack_for_flashattn(qkv, x_mask)
+
+        attn_output = flash_attn_varlen_qkvpacked_func(
+            qkv_packed, cu_seqlens, max_seqlen=x_mask.size(1), dropout_p=self.dropout.p if self.training else 0.0, causal=False
         )
-        # Unpack output
-        attn_output = self.unpack_from_flashattn(attn_output_packed, seq_lens)
-
+        
+        attn_output = self.unpack_from_flashattn(attn_output, x_mask)
         attn_output = rearrange(attn_output, 'b t h h_dim -> b t (h h_dim)')
+
         attn_output = self.out_proj(attn_output)
-        attn_output = self.dropout(attn_output)
         return attn_output
 
 class AdaptiveLayerNorm(nn.Module):
@@ -156,10 +148,10 @@ class TransformerBlock(nn.Module):
             nn.Dropout(dropout)
         )
 
-    def forward(self, x, x_lens, x_mask, time_emb):
+    def forward(self, x, cu_seqlens, x_mask, time_emb):
         # Pre-norm architecture
         normed = self.norm1(x, time_emb)
-        attn_output = self.attn(normed, x_lens, x_mask)
+        attn_output = self.attn(normed, cu_seqlens, x_mask)
         x = x + attn_output
 
         normed = self.norm2(x, time_emb)
@@ -173,13 +165,13 @@ class DownBlock(nn.Module):
     """Combined ResNet + Transformer block"""
     def __init__(self, in_channels, mid_channels, out_channel, num_heads, ff_dim, time_emb_dim, dropout=0.1):
         super(DownBlock, self).__init__()
-        self.resnet = ResNetBlock(in_channels, mid_channels, time_emb_dim, kernel_size=3, dropout=dropout)
+        self.resnet = ResNetBlock(in_channels, mid_channels, time_emb_dim, dropout=dropout)
         self.transformer = TransformerBlock(mid_channels, num_heads, ff_dim, time_emb_dim, dropout=dropout)
         self.out_proj = nn.Linear(mid_channels, out_channel)
 
-    def forward(self, x, x_lens, x_mask, time_emb):
+    def forward(self, x, cu_seqlens, x_mask, time_emb):
         x = self.resnet(x, x_mask, time_emb)
-        x = self.transformer(x, x_lens, x_mask, time_emb)
+        x = self.transformer(x, cu_seqlens, x_mask, time_emb)
         x = self.out_proj(x)
         return x
 
@@ -189,9 +181,9 @@ class Midblock(nn.Module):
         self.resnet = ResNetBlock(channels, channels, time_emb_dim, kernel_size=3, dropout=dropout)
         self.transformer = TransformerBlock(channels, num_heads, ff_dim, time_emb_dim, dropout=dropout)
 
-    def forward(self, x, x_lens, x_mask, time_emb):
+    def forward(self, x, cu_seqlens, x_mask, time_emb):
         x = self.resnet(x, x_mask, time_emb)
-        x = self.transformer(x, x_lens, x_mask, time_emb)
+        x = self.transformer(x, cu_seqlens, x_mask, time_emb)
         return x
 
 class UpBlock(nn.Module):
@@ -203,11 +195,11 @@ class UpBlock(nn.Module):
         self.transformer = TransformerBlock(mid_channel, num_heads, ff_dim, time_emb_dim, dropout=dropout)
         self.out_proj = nn.Linear(mid_channel, out_channels)
 
-    def forward(self, x, skip, x_lens, x_mask, time_emb):
+    def forward(self, x, skip, cu_seqlens, x_mask, time_emb):
         x = x + skip  # Add skip connection first experiment
         x = self.norm(x)  # Then normalize
         x = self.resnet(x, x_mask, time_emb)
-        x = self.transformer(x, x_lens, x_mask, time_emb)
+        x = self.transformer(x, cu_seqlens, x_mask, time_emb)
         x = self.out_proj(x)
         return x
 
@@ -291,7 +283,14 @@ class Decoder(nn.Module):
         ids = torch.arange(0, max_len, device=lengths.device).unsqueeze(0).expand(batch_size, -1)
         mask = ids < lengths.unsqueeze(1)
         return mask
-
+    
+    def cum_seq_lens(self, lengths):
+        """Compute cumulative sequence lengths for FlashAttention"""
+        batch_size = lengths.size(0)
+        cu_seqlens = torch.zeros(batch_size + 1, device=lengths.device, dtype=torch.int32)
+        cu_seqlens[1:] = torch.cumsum(lengths, dim=0)
+        return cu_seqlens
+    
     def forward(self, x, x_lens, time_emb):
         """
         Args:
@@ -300,23 +299,26 @@ class Decoder(nn.Module):
             time_emb: Time embedding [batch, time_emb_dim]
         """
         x_mask = self.sequence_mask(x_lens)
+        cu_seqlens = self.cum_seq_lens(x_lens)
+
         x = self.init_proj(x)
 
         # Downsampling path with skip connections
         skip_connections = []
         for down_block in self.down_blocks:
-            x = down_block(x, x_lens, x_mask, time_emb)
+            x = down_block(x, cu_seqlens, x_mask, time_emb)
             skip_connections.append(x)
 
         # Middle blocks
         for mid_block in self.mid_blocks:
-            x = mid_block(x, x_lens, x_mask, time_emb)
+            x = mid_block(x, cu_seqlens, x_mask, time_emb)
 
         # Upsampling path with skip connections
         for up_block in self.up_blocks:
             skip = skip_connections.pop()
-            x = up_block(x, skip, x_lens, x_mask, time_emb)
+            x = up_block(x, skip, cu_seqlens, x_mask, time_emb)
 
         x = self.final_proj(x)
+        x = x * x_mask.unsqueeze(-1)
             
         return x

@@ -5,8 +5,6 @@ from torch import nn
 from model.encoder import TextEncoder
 from model.decoder import Decoder, TimeEmbedding
 
-from super_monotonic_align import maximum_path
-
 class TTSModel(nn.Module):
     def __init__(self, phoneme_size, encoder_config, decoder_config):
         super(TTSModel, self).__init__()
@@ -33,17 +31,21 @@ class TTSModel(nn.Module):
         mask = ids < lengths.unsqueeze(1)
         return mask
 
-    def expand_input(self, x, path):
-        """Expand text features to audio length using alignment path"""
-        x_expanded = torch.matmul(path.transpose(1, 2), x)
-        return x_expanded
-
     def condition_input(self, expanded_proj, x1, t):
         """OT-CFM interpolation: x_t = (1-t)*x_0 + t*x_1"""
         # t should be [B] -> [B, 1, 1] for broadcasting
         t = t.view(-1, 1, 1)
         conditioned_input = (1 - t) * expanded_proj + t * x1
         return conditioned_input
+
+    def positional_encoding(self, length, dim, device):
+        """Generate sinusoidal positional encoding"""
+        position = torch.arange(0, length, device=device).unsqueeze(1)
+        div_term = torch.exp(torch.arange(0, dim, 2, device=device) * (-torch.log(torch.tensor(10000.0)) / dim))
+        pe = torch.zeros(length, dim, device=device)
+        pe[:, 0::2] = torch.sin(position * div_term)
+        pe[:, 1::2] = torch.cos(position * div_term)
+        return pe
 
     def forward(self, phonemes, target, phoneme_lens, target_lens):
         """
@@ -61,110 +63,60 @@ class TTSModel(nn.Module):
             mas_output: [B, max(phoneme_lens), max(target_lens)] alignment matrix
             target_mask: [B, max(target_lens)] mask for valid audio positions
         """
-        batch_size = phonemes.size(0)
-        
-        # Encode text with mask
-        proj_output, log_dur = self.text_encoder(phonemes, x_lens=phoneme_lens)
+        proj_output, dur = self.text_encoder(phonemes, x_lens=phoneme_lens)
 
-        # Compute alignment using MAS with proper masking
-        # scores: [B, T_text, T_audio]
-        scores = torch.matmul(proj_output, target.transpose(1, 2))
-        scores = scores / (proj_output.size(-1) ** 0.5)
+        audio_lens = dur.sum(dim=1).long()
+        mean_projs = proj_output.mean(dim=1)
+        
+        # expand the mean projections to match target length
+        max_target_len = target.size(1)
+        expanded_proj = mean_projs.unsqueeze(1).expand(-1, max_target_len, -1)
 
-        # Create masks
-        phonemes_mask = self.sequence_mask(phoneme_lens, phonemes.size(1))
-        target_mask = self.sequence_mask(target_lens, target.size(1))
+        # apply sinusoidal positional encoding to th expanded projections
+        pos_enc = self.positional_encoding(max_target_len, target.size(2), phonemes.device)
+        expanded_proj = expanded_proj + pos_enc.unsqueeze(0)
 
-        score_mask = torch.matmul(phonemes_mask.unsqueeze(-1).float(), target_mask.unsqueeze(1).float()).bool()
-        
-        # Get alignment path
-        mas_output = maximum_path(scores, mask=score_mask)
-        
-        # Expand text features to audio length
-        expanded_proj = self.expand_input(proj_output, mas_output)
-        
         # Sample random time steps for CFM (uniform in [0, 1])
-        t = torch.rand(batch_size, device=phonemes.device)
-        
-        # Get time embeddings
+        t = torch.rand(phonemes.size(0), device=phonemes.device)
         time_emb = self.time_embedding(t)
         
         # Create interpolated input: x_t = (1-t)*x_0 + t*x_1
         conditioned_input = self.condition_input(expanded_proj, target, t)
         
-        # Mask the conditioned input to avoid leaking padding
-        conditioned_input = conditioned_input * target_mask.unsqueeze(-1).float()
+        velocities = self.decoder(conditioned_input, x_lens=target_lens, time_emb=time_emb)
         
-        # Predict velocity field with mask
-        velocity = self.decoder(conditioned_input, x_lens=target_lens, time_emb=time_emb)
-
-        # Mask the velocity output
-        velocity = velocity * target_mask.unsqueeze(-1).float()
-        
-        return velocity, log_dur, mas_output
+        return velocities, audio_lens
 
     @torch.inference_mode()
     def synthesize(self, phonemes, phoneme_lens, num_steps=10):
         """
-        Inference using OT-CFM with Euler integration.
+        Inference synthesis using OT-CFM.
         
         Args:
             phonemes: [B, max(phoneme_lens)] phoneme indices
             phoneme_lens: [B] actual lengths of phoneme sequences
-            num_steps: Number of integration steps for ODE solver
-            
+            num_steps: number of ODE integration steps
         Returns:
-            output: [B, max(audio_len), feat_dim] synthesized audio features
-            audio_lens: [B] predicted audio lengths
+            synthesized_features: [B, T, feat_dim] synthesized audio features
+            synthesized_lens: [B] lengths of synthesized audio features
         """
-        batch_size = phonemes.size(0)
-        device = phonemes.device
+        proj_output, dur = self.text_encoder(phonemes, x_lens=phoneme_lens)
         
-        # Encode text
-        proj_output, log_dur_pred = self.text_encoder(phonemes, x_lens=phoneme_lens)
+        audio_lens = dur.sum(dim=1).long()
+        mean_projs = proj_output.mean(dim=1)
         
-        # Get durations from predictions and mask them
-        phoneme_mask = self.sequence_mask(phoneme_lens, phonemes.size(1))
-        dur = torch.clamp(torch.exp(log_dur_pred) - 1, min=1, max=10_000)
-        dur = dur * phoneme_mask.float()  # Zero out padding durations
-        dur = dur.round().long()
-        print(dur)
-        # Compute audio lengths
-        audio_lens = dur.sum(dim=1)
-        max_audio_len = audio_lens.max().item()
-        
-        # Create alignment path: [B, T_text, T_audio]
-        path = torch.zeros(batch_size, phonemes.size(1), max_audio_len, device=device)
-        for b in range(batch_size):
-            pos = 0
-            for i in range(phoneme_lens[b]):
-                dur_i = dur[b, i].item()
-                if pos < max_audio_len:
-                    end_pos = pos + dur_i
-                    path[b, i, pos:end_pos] = 1.0
-                    pos = end_pos
-        
-        # Expand text features to audio length
-        expanded_proj = self.expand_input(proj_output, path)
-        
-        # Create audio mask
-        audio_mask = self.sequence_mask(audio_lens, max_audio_len)
-        
-        # Start from x_0 (text features)
-        x = expanded_proj * audio_mask.unsqueeze(-1).float()
-        
-        # Euler integration for ODE: dx/dt = v(x, t)
+        max_audio_len = audio_lens.max()
+        expanded_proj = mean_projs.unsqueeze(1).expand(-1, max_audio_len, -1)
+
+        # apply sinusoidal positional encoding to th expanded projections
+        pos_enc = self.positional_encoding(max_audio_len, proj_output.size(2), phonemes.device)
+        expanded_proj = expanded_proj + pos_enc.unsqueeze(0)
+
         dt = 1.0 / num_steps
         for step in range(num_steps):
-            t = torch.full((batch_size,), step * dt, device=device)
+            t = torch.full((phonemes.size(0),), step * dt, device=phonemes.device)
             time_emb = self.time_embedding(t)
+            velocity = self.decoder(expanded_proj, x_lens=audio_lens, time_emb=time_emb)
+            expanded_proj = expanded_proj + velocity * dt
             
-            # Predict velocity with masking
-            velocity = self.decoder(x, x_lens=audio_lens, time_emb=time_emb)
-            velocity = velocity * audio_mask.unsqueeze(-1).float()
-            
-            # Euler step: x_{t+dt} = x_t + v(x_t, t) * dt
-            x = x + velocity * dt
-        
-        return x, audio_lens
-    
+        return expanded_proj, audio_lens
