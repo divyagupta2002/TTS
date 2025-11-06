@@ -2,44 +2,23 @@ import torch
 import torch.nn as nn
 from flash_attn import flash_attn_varlen_qkvpacked_func
 from einops import rearrange
-
-class TimeEmbedding(nn.Module):
-    def __init__(self, dim):
-        super(TimeEmbedding, self).__init__()
-        self.dim = dim
-        self.linear1 = nn.Linear(dim, dim * 4)
-        self.activation = nn.SiLU()
-        self.linear2 = nn.Linear(dim * 4, dim)
-
-    def forward(self, t):
-        half_dim = self.dim // 2
-        emb = torch.log(torch.tensor(10000.0, device=t.device)) / (half_dim - 1)
-        emb = torch.exp(torch.arange(half_dim, device=t.device) * -emb)
-        emb = t[:, None] * emb[None, :]
-        emb = torch.cat((emb.sin(), emb.cos()), dim=-1)
-        emb = self.linear1(emb)
-        emb = self.activation(emb)
-        emb = self.linear2(emb)
-        return emb
     
 class ResNetBlock(nn.Module):
-    def __init__(self, in_channels, out_channels, time_emb_dim, kernel_size=5, dilation=1, dropout=0.1):
+    def __init__(self, in_channels, out_channels, kernel_size=5, dilation=1, dropout=0.1):
         super(ResNetBlock, self).__init__()
         # Add dilated convolutions for larger receptive field
         self.conv1 = nn.Conv1d(in_channels, out_channels, kernel_size, padding='same', dilation=dilation)
-        self.time_emb_proj = nn.Linear(time_emb_dim, out_channels)
         self.conv2 = nn.Conv1d(out_channels, out_channels, kernel_size = 3, padding='same', dilation=dilation)
-        self.dropout = nn.Dropout(dropout)
         self.norm1 = nn.LayerNorm(out_channels)
         self.norm2 = nn.LayerNorm(out_channels)
+        self.dropout = nn.Dropout(dropout)
         self.residual_conv = nn.Conv1d(in_channels, out_channels, kernel_size=1) if in_channels != out_channels else nn.Identity()
         self.activation = nn.SiLU()  # SiLU often works better than Mish
     
-    def forward(self, x, x_mask, time_emb):
+    def forward(self, x, x_mask):
         """
         Args:
             x: [B, T, C] input features
-            time_emb: [B, time_emb_dim] time embedding
             x_mask: [B, T] mask (1 for valid, 0 for padding)
         """
         x = rearrange(x, 'b t c -> b c t')
@@ -53,11 +32,6 @@ class ResNetBlock(nn.Module):
         out = self.norm1(out)
         out = self.activation(out)
         out = self.dropout(out)
-
-        # Add time embedding
-        time_emb = self.time_emb_proj(time_emb)
-        time_emb = rearrange(time_emb, 'b c -> b 1 c')
-        out = out + time_emb
         
         # Second conv block
         out = rearrange(out, 'b t c -> b c t')
@@ -165,12 +139,12 @@ class DownBlock(nn.Module):
     """Combined ResNet + Transformer block"""
     def __init__(self, in_channels, mid_channels, out_channel, num_heads, ff_dim, time_emb_dim, dropout=0.1):
         super(DownBlock, self).__init__()
-        self.resnet = ResNetBlock(in_channels, mid_channels, time_emb_dim, dropout=dropout)
+        self.resnet = ResNetBlock(in_channels, mid_channels, dropout=dropout)
         self.transformer = TransformerBlock(mid_channels, num_heads, ff_dim, time_emb_dim, dropout=dropout)
         self.out_proj = nn.Linear(mid_channels, out_channel)
 
     def forward(self, x, cu_seqlens, x_mask, time_emb):
-        x = self.resnet(x, x_mask, time_emb)
+        x = self.resnet(x, x_mask)
         x = self.transformer(x, cu_seqlens, x_mask, time_emb)
         x = self.out_proj(x)
         return x
@@ -178,11 +152,11 @@ class DownBlock(nn.Module):
 class Midblock(nn.Module):
     def __init__(self, channels, num_heads, ff_dim, time_emb_dim, dropout=0.1):
         super(Midblock, self).__init__()
-        self.resnet = ResNetBlock(channels, channels, time_emb_dim, kernel_size=3, dropout=dropout)
+        self.resnet = ResNetBlock(channels, channels, kernel_size=3, dropout=dropout)
         self.transformer = TransformerBlock(channels, num_heads, ff_dim, time_emb_dim, dropout=dropout)
 
     def forward(self, x, cu_seqlens, x_mask, time_emb):
-        x = self.resnet(x, x_mask, time_emb)
+        x = self.resnet(x, x_mask)
         x = self.transformer(x, cu_seqlens, x_mask, time_emb)
         return x
 
@@ -191,14 +165,14 @@ class UpBlock(nn.Module):
     def __init__(self, in_channels, mid_channel, out_channels, num_heads, ff_dim, time_emb_dim, dropout=0.1):
         super(UpBlock, self).__init__()
         self.norm = nn.LayerNorm(in_channels)
-        self.resnet = ResNetBlock(in_channels, mid_channel, time_emb_dim, kernel_size=3, dropout=dropout)
+        self.resnet = ResNetBlock(in_channels, mid_channel, kernel_size=3, dropout=dropout)
         self.transformer = TransformerBlock(mid_channel, num_heads, ff_dim, time_emb_dim, dropout=dropout)
         self.out_proj = nn.Linear(mid_channel, out_channels)
 
     def forward(self, x, skip, cu_seqlens, x_mask, time_emb):
         x = x + skip  # Add skip connection first experiment
         x = self.norm(x)  # Then normalize
-        x = self.resnet(x, x_mask, time_emb)
+        x = self.resnet(x, x_mask)
         x = self.transformer(x, cu_seqlens, x_mask, time_emb)
         x = self.out_proj(x)
         return x

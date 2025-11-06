@@ -15,17 +15,18 @@ class DataConfig:
 class TrainingConfig:
     """Training configuration"""
     learning_rate: float = 0.01
-    epochs: int = 30
+    epochs: int = 15
     warmup_steps: int = 100
     grad_clip: float = 1.0
-    logdir: str = "logs/exp_3"
-    snapshot_path: str = "snapshots2/model.pt"
+    logdir: str = "logs/exp_v2.4"
+    snapshot_path: str = "snapshotsv2.4/model.pt"
     eval_every: int = 1
     save_every: int = 5
 
 @dataclass
 class EncoderConfig:
     """Text Encoder configuration"""
+    phoneme_size: int = len(DataConfig().char2idx)
     embed_dim: int = 384
     num_heads: int = 4
     ff_dim: int = 1024
@@ -50,7 +51,6 @@ class DecoderConfig:
 @dataclass
 class ModelConfig:
     """Full TTS Model configuration"""
-    phoneme_size: int = len(DataConfig().char2idx)
     encoder: EncoderConfig = field(default_factory=EncoderConfig)
     decoder: DecoderConfig = field(default_factory=DecoderConfig)
     data: DataConfig = field(default_factory=DataConfig)

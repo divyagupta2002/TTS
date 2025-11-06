@@ -150,14 +150,25 @@ class Encoder(nn.Module):
             x = layer(x, x_lens, x_mask)
         return x
     
-    
 
 class TextEncoder(nn.Module):
-    def __init__(self, phoneme_size, embed_dim, num_heads, ff_dim, num_layers, window_size, dropout, dur_pred_hidden_dim, proj_dim):
+    def __init__(self, config):
         super(TextEncoder, self).__init__()
-        self.encoder = Encoder(phoneme_size, embed_dim, num_heads, ff_dim, num_layers, window_size, dropout)
-        self.proj = nn.Linear(embed_dim, proj_dim)
-        self.duration_predictor = DurationPredictor(embed_dim, dur_pred_hidden_dim, p_dropout=dropout)
+        self.encoder = Encoder(
+            phoneme_size=config.phoneme_size,
+            embed_dim=config.embed_dim,
+            num_heads=config.num_heads,
+            ff_dim=config.ff_dim,
+            num_layers=config.num_layers,
+            window_size=config.window_size,
+            dropout=config.dropout
+        )
+        self.proj = nn.Linear(config.embed_dim, config.proj_dim)
+        self.duration_predictor = DurationPredictor(
+            embed_dim=config.embed_dim,
+            hidden_dim=config.dur_pred_hidden_dim,
+            p_dropout=config.dropout
+        )
 
     def sequence_mask(self, lengths, max_len=None):
         """Generate mask from lengths: [B, T] with True for valid positions"""

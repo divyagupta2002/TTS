@@ -106,24 +106,24 @@ class DistributedTrainer:
                 padded_audios, audio_lens = padded_audios.to(self.gpu_id), audio_lens.to(self.gpu_id)
 
                 with torch.amp.autocast(device_type='cuda', dtype = torch.bfloat16):
-                    velocity, dur = self.model(padded_tokens, padded_audios, token_lens, audio_lens)
-                    vel_loss = self.loss_fn(velocity, padded_audios)
-
-                    dur_loss = self.loss_fn(dur, audio_lens)
-                    loss = vel_loss + dur_loss
+                    velocity, dur, gt_vel, gt_dur = self.model(padded_tokens, padded_audios, token_lens, audio_lens)
+                    vel_loss = self.loss_fn(velocity, gt_vel)
+                    dur_loss = self.loss_fn(dur, gt_dur)
+                    loss = vel_loss*0 + dur_loss
                     
                 loss.backward()
-                clip_grad_norm_(self.model.parameters(), max_norm=self.grad_clip)
+                # clip_grad_norm_(self.model.parameters(), max_norm=self.grad_clip)
                 optimizer.step()
                 lr_scheduler.step()
                 optimizer.zero_grad()
 
                 global_step += 1
-                reduced_loss = loss.detach().clone()
+                reduced_loss = torch.tensor([vel_loss.detach(), dur_loss.detach(), loss.detach()], device=self.gpu_id)
                 dist.reduce(reduced_loss, dst=0, op=dist.ReduceOp.AVG)  # will get called on only after word_size steps, and not on every step
                 if self.writer:
-                    avg_loss = reduced_loss.item() 
-                    self.writer.add_scalar("Train/Loss", avg_loss, global_step)
+                    self.writer.add_scalar("Train/Loss", reduced_loss[2].item(), global_step)
+                    self.writer.add_scalar("Train/dur_Loss", reduced_loss[1].item(), global_step)
+                    self.writer.add_scalar("Train/vel_Loss", reduced_loss[0].item(), global_step)
                     self.writer.add_scalar("Train/LR", lr_scheduler.get_last_lr()[0], global_step)
             self.epochs_ran += 1
 
@@ -145,27 +145,29 @@ class DistributedTrainer:
     @torch.inference_mode()
     def evaluate(self):
         self.model.eval()
-        total_loss = torch.tensor(0.0, device=self.gpu_id)
+        total_loss = torch.zeros(3, device=self.gpu_id)  # vel_loss, dur_loss, total_loss
         progress_bar = tqdm(self.val_dataloader, desc=f"GPU {self.gpu_id} Validation", position=self.gpu_id, leave=False)
         for phonemes, phoneme_lens, targets, target_lens in progress_bar:
             phonemes, phoneme_lens = phonemes.to(self.gpu_id), phoneme_lens.to(self.gpu_id)
             targets, target_lens = targets.to(self.gpu_id), target_lens.to(self.gpu_id)
 
             with torch.amp.autocast(device_type='cuda', dtype = torch.bfloat16):
-                velocity, dur = self.model(phonemes, targets, phoneme_lens, target_lens)
-                vel_loss = self.loss_fn(velocity, targets)
-                dur_loss = self.loss_fn(dur, target_lens)
+                velocity, dur, gt_vel, gt_dur = self.model(phonemes, targets, phoneme_lens, target_lens)
+                vel_loss = self.loss_fn(velocity, gt_vel)
+                dur_loss = self.loss_fn(dur, gt_dur)
                 loss = vel_loss + dur_loss
 
-            total_loss += loss
+            total_loss += torch.tensor([vel_loss, dur_loss, loss], device=self.gpu_id)
 
         dist.reduce(total_loss, dst=0, op=dist.ReduceOp.SUM)
         if self.writer:    
             global_step = self.epochs_ran * self.ep_steps
-            avg_loss = total_loss.item() / self.val_steps
-            self.writer.add_scalar("Val/Loss", avg_loss, global_step)
+            avg_loss = total_loss / self.val_steps
+            self.writer.add_scalar("Val/Loss", avg_loss[2].item(), global_step)
+            self.writer.add_scalar("Val/Vel_Loss", avg_loss[0].item(), global_step)
+            self.writer.add_scalar("Val/Dur_Loss", avg_loss[1].item(), global_step)
             logger.info(f"Validation Loss at epoch {self.epochs_ran}: {avg_loss}")
-            return avg_loss
+            return avg_loss[2].item()
 
     def _save_snapshot(self, snapshot_path=None):
         try:
@@ -189,9 +191,7 @@ def main():
     config = ModelConfig()
 
     # initialize model
-    model = TTSModel(phoneme_size=config.phoneme_size,
-                     encoder_config=config.encoder,
-                    decoder_config=config.decoder)
+    model = TTSModel(encoder_config=config.encoder, decoder_config=config.decoder)
 
     # Load datasets
     train_dataset, val_dataset = create_train_val_datasets(

@@ -74,7 +74,6 @@ def main():
     
     # initialize model
     model = TTSModel(
-        phoneme_size=config.phoneme_size,
         encoder_config=config.encoder,
         decoder_config=config.decoder
     ).to(device)

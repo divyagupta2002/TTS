@@ -3,22 +3,31 @@ import torch
 from torch import nn
 
 from model.encoder import TextEncoder
-from model.decoder import Decoder, TimeEmbedding
+from model.decoder import Decoder
+
+class TimeEmbedding(nn.Module):
+    def __init__(self, dim):
+        super(TimeEmbedding, self).__init__()
+        self.dim = dim
+        self.linear1 = nn.Linear(dim, dim * 4)
+        self.activation = nn.SiLU()
+        self.linear2 = nn.Linear(dim * 4, dim)
+
+    def forward(self, t):
+        half_dim = self.dim // 2
+        emb = torch.log(torch.tensor(10000.0, device=t.device)) / (half_dim - 1)
+        emb = torch.exp(torch.arange(half_dim, device=t.device) * -emb)
+        emb = t[:, None] * emb[None, :]
+        emb = torch.cat((emb.sin(), emb.cos()), dim=-1)
+        emb = self.linear1(emb)
+        emb = self.activation(emb)
+        emb = self.linear2(emb)
+        return emb
 
 class TTSModel(nn.Module):
-    def __init__(self, phoneme_size, encoder_config, decoder_config):
+    def __init__(self, encoder_config, decoder_config):
         super(TTSModel, self).__init__()
-        self.text_encoder = TextEncoder(
-            phoneme_size=phoneme_size,
-            embed_dim=encoder_config.embed_dim,
-            num_heads=encoder_config.num_heads,
-            ff_dim=encoder_config.ff_dim,
-            num_layers=encoder_config.num_layers,
-            window_size=encoder_config.window_size,
-            dropout=encoder_config.dropout,
-            dur_pred_hidden_dim=encoder_config.dur_pred_hidden_dim,
-            proj_dim=encoder_config.proj_dim
-        )
+        self.text_encoder = TextEncoder(config=encoder_config)
         self.decoder = Decoder(config=decoder_config)
         self.time_embedding = TimeEmbedding(decoder_config.time_emb_dim)
 
@@ -60,21 +69,24 @@ class TTSModel(nn.Module):
         Returns:
             velocity: [B, max(target_lens), feat_dim] predicted velocity field
             log_dur: [B, max(phoneme_lens)] predicted log durations
-            mas_output: [B, max(phoneme_lens), max(target_lens)] alignment matrix
-            target_mask: [B, max(target_lens)] mask for valid audio positions
+            gt_vel: [B, max(target_lens), feat_dim] ground truth velocity field
+            gt_dur: [B] ground truth log durations
         """
         proj_output, dur = self.text_encoder(phonemes, x_lens=phoneme_lens)
 
-        audio_lens = dur.sum(dim=1).long()
+        audio_lens = dur.sum(dim=1)
         mean_projs = proj_output.mean(dim=1)
         
         # expand the mean projections to match target length
         max_target_len = target.size(1)
         expanded_proj = mean_projs.unsqueeze(1).expand(-1, max_target_len, -1)
 
-        # apply sinusoidal positional encoding to th expanded projections
         pos_enc = self.positional_encoding(max_target_len, target.size(2), phonemes.device)
         expanded_proj = expanded_proj + pos_enc.unsqueeze(0)
+
+        # get tarhet velocity (x1 - x0) and ground truth duration
+        gt_vel = target - expanded_proj
+        gt_dur = target_lens.log()
 
         # Sample random time steps for CFM (uniform in [0, 1])
         t = torch.rand(phonemes.size(0), device=phonemes.device)
@@ -85,7 +97,7 @@ class TTSModel(nn.Module):
         
         velocities = self.decoder(conditioned_input, x_lens=target_lens, time_emb=time_emb)
         
-        return velocities, audio_lens
+        return velocities, audio_lens, gt_vel, gt_dur
 
     @torch.inference_mode()
     def synthesize(self, phonemes, phoneme_lens, num_steps=10):
@@ -102,8 +114,11 @@ class TTSModel(nn.Module):
         """
         proj_output, dur = self.text_encoder(phonemes, x_lens=phoneme_lens)
         
-        audio_lens = dur.sum(dim=1).long()
+        audio_lens = torch.exp(dur.sum(dim=1))
         mean_projs = proj_output.mean(dim=1)
+
+        print("Mean projections shape:", mean_projs.shape)
+        print("Audio lengths:", audio_lens)
         
         max_audio_len = audio_lens.max()
         expanded_proj = mean_projs.unsqueeze(1).expand(-1, max_audio_len, -1)
