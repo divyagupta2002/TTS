@@ -9,9 +9,8 @@ class TimeEmbedding(nn.Module):
     def __init__(self, dim):
         super(TimeEmbedding, self).__init__()
         self.dim = dim
-        self.linear1 = nn.Linear(dim, dim * 4)
+        self.linear = nn.Linear(dim, dim)
         self.activation = nn.SiLU()
-        self.linear2 = nn.Linear(dim * 4, dim)
 
     def forward(self, t):
         half_dim = self.dim // 2
@@ -19,9 +18,8 @@ class TimeEmbedding(nn.Module):
         emb = torch.exp(torch.arange(half_dim, device=t.device) * -emb)
         emb = t[:, None] * emb[None, :]
         emb = torch.cat((emb.sin(), emb.cos()), dim=-1)
-        emb = self.linear1(emb)
+        emb = self.linear(emb)
         emb = self.activation(emb)
-        emb = self.linear2(emb)
         return emb
 
 class TTSModel(nn.Module):
@@ -58,8 +56,6 @@ class TTSModel(nn.Module):
 
     def forward(self, phonemes, target, phoneme_lens, target_lens):
         """
-        Training forward pass for OT-CFM.
-        
         Args:
             phonemes: [B, max(phoneme_lens)] phoneme indices
             target: [B, max(target_lens), feat_dim] target audio features
@@ -74,7 +70,7 @@ class TTSModel(nn.Module):
         """
         proj_output, dur = self.text_encoder(phonemes, x_lens=phoneme_lens)
 
-        audio_lens = dur.sum(dim=1)
+        pred_lens = dur.sum(dim=1)
         mean_projs = proj_output.mean(dim=1)
         
         # expand the mean projections to match target length
@@ -84,20 +80,17 @@ class TTSModel(nn.Module):
         pos_enc = self.positional_encoding(max_target_len, target.size(2), phonemes.device)
         expanded_proj = expanded_proj + pos_enc.unsqueeze(0)
 
-        # get tarhet velocity (x1 - x0) and ground truth duration
         gt_vel = target - expanded_proj
         gt_dur = target_lens.log()
 
-        # Sample random time steps for CFM (uniform in [0, 1])
-        t = torch.rand(phonemes.size(0), device=phonemes.device)
-        time_emb = self.time_embedding(t)
-        
         # Create interpolated input: x_t = (1-t)*x_0 + t*x_1
+        t = torch.rand(phonemes.size(0), device=phonemes.device)
         conditioned_input = self.condition_input(expanded_proj, target, t)
-        
+
+        time_emb = self.time_embedding(t)
         velocities = self.decoder(conditioned_input, x_lens=target_lens, time_emb=time_emb)
         
-        return velocities, audio_lens, gt_vel, gt_dur
+        return velocities, pred_lens, gt_vel, gt_dur
 
     @torch.inference_mode()
     def synthesize(self, phonemes, phoneme_lens, num_steps=10):
@@ -114,13 +107,13 @@ class TTSModel(nn.Module):
         """
         proj_output, dur = self.text_encoder(phonemes, x_lens=phoneme_lens)
         
-        audio_lens = torch.exp(dur.sum(dim=1))
+        pred_lens = torch.exp(dur.sum(dim=1)).long()
         mean_projs = proj_output.mean(dim=1)
 
         print("Mean projections shape:", mean_projs.shape)
-        print("Audio lengths:", audio_lens)
+        print("Audio lengths:", pred_lens)
         
-        max_audio_len = audio_lens.max()
+        max_audio_len = pred_lens.max()
         expanded_proj = mean_projs.unsqueeze(1).expand(-1, max_audio_len, -1)
 
         # apply sinusoidal positional encoding to th expanded projections
@@ -131,7 +124,7 @@ class TTSModel(nn.Module):
         for step in range(num_steps):
             t = torch.full((phonemes.size(0),), step * dt, device=phonemes.device)
             time_emb = self.time_embedding(t)
-            velocity = self.decoder(expanded_proj, x_lens=audio_lens, time_emb=time_emb)
+            velocity = self.decoder(expanded_proj, x_lens=pred_lens, time_emb=time_emb)
             expanded_proj = expanded_proj + velocity * dt
             
-        return expanded_proj, audio_lens
+        return expanded_proj, pred_lens

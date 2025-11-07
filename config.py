@@ -18,8 +18,7 @@ class TrainingConfig:
     epochs: int = 15
     warmup_steps: int = 100
     grad_clip: float = 1.0
-    logdir: str = "logs/exp_v2.4"
-    snapshot_path: str = "snapshotsv2.4/model.pt"
+    logdir: str = "logs/exp_r1"
     eval_every: int = 1
     save_every: int = 5
 

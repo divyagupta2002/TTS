@@ -62,7 +62,7 @@ class MultiHeadSlidingAttention(nn.Module):
         mask_flat = mask.flatten()
 
         # rearrange for contiguous packed layout
-        q = rearrange(q, 'b t h h_dim -> (b t) h h_dim')    
+        q = rearrange(q, 'b t h h_dim -> (b t) h h_dim')     
         k = rearrange(k, 'b t h h_dim -> (b t) h h_dim')
         v = rearrange(v, 'b t h h_dim -> (b t) h h_dim')
 
@@ -85,11 +85,16 @@ class MultiHeadSlidingAttention(nn.Module):
     def forward(self, x, cu_seqlens, x_mask):
         qkv = self.qkv_proj(x)
         qkv = rearrange(qkv, 'b t (three h h_dim) -> b t three h h_dim', three=3, h=self.num_heads, h_dim=self.head_dim)
-        q, k, v = qkv.unbind(dim=2)  # Each is [b, t, h, h_dim]
+        q, k, v = qkv.unbind(dim=2)  # Each is [b, t, h, h_dim] need (batch, heads, seq len, dimension of head)
+        
+        q = rearrange(q, 'b t h h_dim -> b h t h_dim')
+        k = rearrange(k, 'b t h h_dim -> b h t h_dim')
 
-        # Apply rotary embeddings
         q = self.rotary_emb.rotate_queries_or_keys(q)
         k = self.rotary_emb.rotate_queries_or_keys(k)
+
+        q = rearrange(q, 'b h t h_dim -> b t h h_dim')
+        k = rearrange(k, 'b h t h_dim -> b t h h_dim')
 
         q_flat, k_flat, v_flat= self.pack_for_flashattn(q, k, v, x_mask)
 

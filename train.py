@@ -45,17 +45,16 @@ class DistributedTrainer:
         self.writer = SummaryWriter(log_dir=training_config.logdir) if gpu_id == 0 else None
         self.eval_every = training_config.eval_every
         self.save_every = training_config.save_every
-        self.snapshot_path = training_config.snapshot_path
-
-        self.loss_fn = torch.nn.MSELoss()
-
+        self.snapshot_path = os.path.join(training_config.logdir, "snapshots/model_last.pt")
         os.makedirs(os.path.dirname(self.snapshot_path), exist_ok=True)
+
         if os.path.exists(self.snapshot_path):
             self._load_snapshot(self.snapshot_path, map_location=f"cuda:{gpu_id}")
             logger.info(f"Loaded model snapshot from {self.snapshot_path} on GPU {gpu_id} with epoch {self.epochs_ran}")
 
+        self.loss_fn = torch.nn.MSELoss()
 
-        self.model = DDP(self.model, device_ids=[self.gpu_id], find_unused_parameters=True)
+        self.model = DDP(self.model, device_ids=[self.gpu_id])
         self.train_dataloader, self.ep_steps = self._prepare_dataloader(train_dataset, batch_size)
         self.val_dataloader, self.val_steps = self._prepare_dataloader(val_dataset, batch_size, shuffle=False)
         self.total_steps = self.num_epochs * self.ep_steps
@@ -109,10 +108,10 @@ class DistributedTrainer:
                     velocity, dur, gt_vel, gt_dur = self.model(padded_tokens, padded_audios, token_lens, audio_lens)
                     vel_loss = self.loss_fn(velocity, gt_vel)
                     dur_loss = self.loss_fn(dur, gt_dur)
-                    loss = vel_loss*0 + dur_loss
+                    loss = vel_loss + dur_loss
                     
                 loss.backward()
-                # clip_grad_norm_(self.model.parameters(), max_norm=self.grad_clip)
+                clip_grad_norm_(self.model.parameters(), max_norm=self.grad_clip)
                 optimizer.step()
                 lr_scheduler.step()
                 optimizer.zero_grad()
@@ -121,9 +120,9 @@ class DistributedTrainer:
                 reduced_loss = torch.tensor([vel_loss.detach(), dur_loss.detach(), loss.detach()], device=self.gpu_id)
                 dist.reduce(reduced_loss, dst=0, op=dist.ReduceOp.AVG)  # will get called on only after word_size steps, and not on every step
                 if self.writer:
-                    self.writer.add_scalar("Train/Loss", reduced_loss[2].item(), global_step)
-                    self.writer.add_scalar("Train/dur_Loss", reduced_loss[1].item(), global_step)
                     self.writer.add_scalar("Train/vel_Loss", reduced_loss[0].item(), global_step)
+                    self.writer.add_scalar("Train/dur_Loss", reduced_loss[1].item(), global_step)
+                    self.writer.add_scalar("Train/Loss", reduced_loss[2].item(), global_step)
                     self.writer.add_scalar("Train/LR", lr_scheduler.get_last_lr()[0], global_step)
             self.epochs_ran += 1
 
@@ -163,9 +162,9 @@ class DistributedTrainer:
         if self.writer:    
             global_step = self.epochs_ran * self.ep_steps
             avg_loss = total_loss / self.val_steps
-            self.writer.add_scalar("Val/Loss", avg_loss[2].item(), global_step)
             self.writer.add_scalar("Val/Vel_Loss", avg_loss[0].item(), global_step)
             self.writer.add_scalar("Val/Dur_Loss", avg_loss[1].item(), global_step)
+            self.writer.add_scalar("Val/Loss", avg_loss[2].item(), global_step)
             logger.info(f"Validation Loss at epoch {self.epochs_ran}: {avg_loss}")
             return avg_loss[2].item()
 
